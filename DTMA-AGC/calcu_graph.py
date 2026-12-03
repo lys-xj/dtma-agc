@@ -1,85 +1,62 @@
-import numpy as np
+import argparse
+import os
+import warnings
+
+warnings.filterwarnings("ignore", category=UserWarning, module="torch.cuda")
+
+from utils import BASE_DIR, build_mutual_knn_graph, load_config, load_data, save_graph_edges
+
+os.chdir(BASE_DIR)
 
 
-def normalize_l1(features):
-    row_norms = np.abs(features).sum(axis=1, keepdims=True)
-    row_norms[row_norms == 0] = 1e-8
-    return features / row_norms
+def parse_args():
+    parser = argparse.ArgumentParser(description="Build dataset graphs for DTMA-AGC")
+    parser.add_argument("--dataset", type=str, default="acm")
+    parser.add_argument("--config", type=str, default=None)
+    parser.add_argument("--k", type=int, default=None)
+    parser.add_argument("--metric", type=str, default=None, choices=["euclidean", "cosine"])
+    parser.add_argument("--mutual", dest="mutual", action="store_true", default=True)
+    parser.add_argument("--no-mutual", dest="mutual", action="store_false")
+    parser.add_argument("--output", type=str, default=None)
+    parser.add_argument("--force", action="store_true", help="rebuild a native graph dataset")
+    return parser.parse_args()
 
 
-def pairwise_euclidean_dist(features):
-    features_sq = np.sum(features ** 2, axis=1, keepdims=True)
-    dist_sq = features_sq + features_sq.T - 2 * np.dot(features, features.T)
-    dist_sq = np.maximum(dist_sq, 0)
-    return np.sqrt(dist_sq)
-def construct_graph(features, label, method='ncos', dynamic_k=True, dataset_name='acm'):
-    import os
-    if not os.path.exists('graph'):
-        os.makedirs('graph')
+def main():
+    args = parse_args()
+    config = load_config(args.dataset, args.config)
 
-    num = len(label)
-    dist = None
+    if args.k is not None:
+        config["top_k"] = args.k
+    if args.metric is not None:
+        config["metric"] = args.metric
+    config["mutual_knn"] = args.mutual
 
-    if method == 'heat':
-        dist = -0.5 * pairwise_euclidean_dist(features) ** 2
-        dist = np.exp(dist)
-    elif method == 'cos':
-        features[features > 0] = 1
-        dist = np.dot(features, features.T)
-    elif method == 'ncos':
-        features[features > 0] = 1
-        features = normalize_l1(features)
-        dist = np.dot(features, features.T)
+    output_path = args.output or config["graph_path"]
 
-    if dynamic_k:
-        avg_sim = np.mean(dist)
-        std_sim = np.std(dist)
-        if avg_sim > 0.7:
-            topk = max(5, min(10, int(8 - (avg_sim - 0.7) / 0.05)))
-        elif avg_sim > 0.4:
-            topk = max(10, min(15, int(12 - (avg_sim - 0.4) / 0.03)))
-        else:
-            topk = max(15, min(20, int(18 - (avg_sim - 0.2) / 0.02)))
-        print(f"Dynamic K value adjusted to: {topk}")
+    if config.get("graph_type") == "native" and not args.force:
+        if os.path.exists(output_path):
+            print(f"Native graph is already available: {output_path}")
+            print("Use --force only when you intentionally want to rebuild it from features.")
+            return
+        raise FileNotFoundError(
+            f"Native graph not found: {output_path}. Place the original edge file there or use --force."
+        )
 
-        k_value_path = f'graph/{dataset_name}_k_value.txt'
-        with open(k_value_path, 'w') as f:
-            f.write(str(topk))
-        print(f"K value saved to: {k_value_path}")
-    else:
-        topk = 10
+    dataset = load_data(args.dataset, config)
+    adj = build_mutual_knn_graph(
+        dataset.x,
+        k=config["top_k"],
+        metric=config["metric"],
+        mutual=config["mutual_knn"],
+        binary=True,
+    )
+    save_graph_edges(adj, output_path)
+    print(
+        f"Graph saved to {output_path} | nodes={adj.shape[0]} | "
+        f"edges={adj.nnz} | k={config['top_k']} | metric={config['metric']} | mutual={config['mutual_knn']}"
+    )
 
-    fname = f'graph/{dataset_name}{topk}_graph.txt'
-    inds = []
-    for i in range(dist.shape[0]):
-        threshold = np.mean(dist[i, :]) - 0.1 * std_sim
-        candidates = np.where(dist[i, :] > threshold)[0]
-        if len(candidates) > topk + 1:
-            ind = np.argpartition(dist[i, candidates], -(topk + 1))[-(topk + 1):]
-            inds.append(candidates[ind])
-        else:
-            ind = np.argpartition(dist[i, :], -(topk + 1))[-(topk + 1):]
-            inds.append(ind)
 
-    f = open(fname, 'w')
-    counter = 0
-    A = np.zeros_like(dist)
-    for i, v in enumerate(inds):
-        for vv in v:
-            if vv == i:
-                pass
-            else:
-                weight = dist[i, vv]
-                if label[vv] != label[i]:
-                    counter += 1
-                f.write(f'{i} {vv} {weight:.4f}\n')
-    f.close()
-    print('error rate: {}'.format(counter / (num * topk)))
-    print(f"Graph file generated: {fname}")
-
-    return topk
-
-acm = np.loadtxt('data/acm.txt', dtype=float)
-label = np.loadtxt('data/acm_label.txt', dtype=int)
-dynamic_k_value = construct_graph(acm, label, 'ncos', dynamic_k=True, dataset_name='acm')
-print(f"Final dynamic K value: {dynamic_k_value}")
+if __name__ == "__main__":
+    main()
