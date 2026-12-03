@@ -1,9 +1,7 @@
-# GNN.py
-import math
 import torch
 import torch.nn.functional as F
-from torch.nn.parameter import Parameter
 from torch.nn.modules.module import Module
+from torch.nn.parameter import Parameter
 
 
 class GNNLayer(Module):
@@ -24,30 +22,40 @@ class GNNLayer(Module):
         return output
 
 
-class DynamicTopologyOptimizer(Module):
-
-    def __init__(self, feature_dim, temperature=0.5):
-        super(DynamicTopologyOptimizer, self).__init__()
-        self.temperature = temperature
-        self.alpha = Parameter(torch.tensor(0.5))
-        self.feature_dim = feature_dim
+class DynamicTopologyModule(Module):
+    def __init__(self, top_k, temperature=1.0, alpha=0.3, stop_gradient=True, eps=1e-12):
+        super(DynamicTopologyModule, self).__init__()
+        self.top_k = int(top_k)
+        self.eps = eps
+        self.stop_gradient = stop_gradient
+        self.register_buffer("temperature", torch.tensor(float(temperature), dtype=torch.float32))
+        self.register_buffer("alpha", torch.tensor(float(alpha), dtype=torch.float32))
 
     def forward(self, features, original_adj):
         n_nodes = features.shape[0]
+        top_k = min(self.top_k, n_nodes - 1)
 
         features_norm = F.normalize(features, p=2, dim=1)
-        semantic_sim = torch.mm(features_norm, features_norm.t())
+        semantic_similarity = torch.mm(features_norm, features_norm.t())
 
-        dynamic_adj = F.softmax(semantic_sim / self.temperature, dim=1)
+        similarity_without_self = semantic_similarity.clone()
+        similarity_without_self.fill_diagonal_(-float("inf"))
+        topk_values, topk_indices = torch.topk(similarity_without_self, k=top_k, dim=1)
+
+        topology_mask = torch.zeros_like(semantic_similarity)
+        topology_mask.scatter_(1, topk_indices, 1.0)
+
+        if self.stop_gradient:
+            topology_mask = topology_mask.detach()
+
+        masked_similarity = semantic_similarity * topology_mask
+        masked_similarity = masked_similarity.masked_fill(topology_mask == 0, -1e9)
+        dynamic_adj = F.softmax(masked_similarity / self.temperature, dim=1)
 
         if original_adj.is_sparse:
             original_adj_dense = original_adj.to_dense()
         else:
             original_adj_dense = original_adj
 
-        alpha = torch.sigmoid(self.alpha)
-        optimized_adj = alpha * original_adj_dense + (1 - alpha) * dynamic_adj
-
-        return optimized_adj
-
-
+        fused_adj = self.alpha * original_adj_dense + (1.0 - self.alpha) * dynamic_adj
+        return fused_adj
