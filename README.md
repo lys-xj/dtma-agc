@@ -11,3 +11,7 @@ pip install -r requirements.txt
 2. Run the pretrain.py file directly
 3. Run the calcu_graph.py file directly
 4. Run the dtma.py file directly
+#Configuration
+Dataset-specific parameters are stored in DTMA-AGC/configs/datasets.json.
+#Results
+Training outputs and summary JSON files are saved in DTMA-AGC/results/.
